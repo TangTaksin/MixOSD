@@ -4,6 +4,8 @@ A tiny, native Rust **Windows 11 Volume + Per-App Mixer OSD**.
 
 Press your keyboard **Volume Up / Down / Mute** keys to show a sleek dark rounded pill matching Windows 11's accent color — with **Master volume + active per-app Volume Mixer sliders** right underneath (suppressing the default single-bar Windows OSD).
 
+![MixOSD Screenshot](assets/screenshot.png)
+
 ## Features
 - Intercepts `VK_VOLUME_UP`, `VK_VOLUME_DOWN`, `VK_VOLUME_MUTE` via `WH_KEYBOARD_LL` (no system injection!)
 - Reads active audio sessions via Windows Core Audio (`IAudioSessionManager2`)
