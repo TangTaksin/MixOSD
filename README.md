@@ -9,6 +9,7 @@ Press your keyboard **Volume Up / Down / Mute** keys to show a sleek dark rounde
 ## Features
 - Intercepts `VK_VOLUME_UP`, `VK_VOLUME_DOWN`, `VK_VOLUME_MUTE` via `WH_KEYBOARD_LL` (no system injection!)
 - Reads active audio sessions via Windows Core Audio (`IAudioSessionManager2`)
+- Shows the active **Output Device** at the bottom of the OSD — click it to expand an inline device picker and switch the default audio output device instantly (also available in the tray / right-click **Output Device** submenu)
 - Auto-matches your Windows 11 Accent Color (`AccentPalette`) and Dark/Light mode
 - Drag sliders, scroll mouse wheel on any row, or click any icon to mute
 - Hovering pauses auto-hide; moving away fades out smoothly
