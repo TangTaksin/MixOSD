@@ -1,4 +1,4 @@
-use crate::audio::AudioState;
+use crate::audio::{AudioState, DeviceKind};
 use crate::theme::{argb, Theme};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
@@ -8,27 +8,28 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
 };
 use windows::Win32::Graphics::GdiPlus::{
-    GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHICON, GdipCreateBitmapFromScan0,
-    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
+    GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateBitmapFromHICON,
+    GdipCreateBitmapFromScan0, GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreatePath,
+    GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRect, GdipDrawLine, GdipDrawPath,
-    GdipDrawString, GdipFillEllipse, GdipFillPath, GdipGetImageGraphicsContext, GdipGraphicsClear,
-    GdipSetCompositingMode, GdipSetCompositingQuality, GdipSetInterpolationMode,
-    GdipSetPixelOffsetMode, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap,
-    GdipSetSmoothingMode, GdipSetStringFormatAlign, GdipSetStringFormatFlags,
-    GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming, GdipSetTextRenderingHint,
-    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, CompositingModeSourceOver,
-    CompositingQualityHighQuality, FillModeAlternate, FontStyleRegular, GpBitmap, GpBrush, GpFont,
-    GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill, GpStringFormat,
-    InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, PixelOffsetModeHighQuality,
-    RectF, SmoothingModeAntiAlias, StringAlignmentCenter, StringAlignmentFar, StringAlignmentNear,
-    StringFormatFlagsNoWrap, StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit,
-    UnitPixel,
+    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawEllipse, GdipDrawImageRect, GdipDrawLine,
+    GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath, GdipGetImageGraphicsContext,
+    GdipGraphicsClear, GdipSetCompositingMode, GdipSetCompositingQuality,
+    GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap,
+    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
+    GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput,
+    CompositingModeSourceOver, CompositingQualityHighQuality, FillModeAlternate, FontStyleRegular,
+    GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath, GpPen, GpSolidFill,
+    GpStringFormat, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound,
+    PixelOffsetModeHighQuality, RectF, SmoothingModeAntiAlias, StringAlignmentCenter,
+    StringAlignmentFar, StringAlignmentNear, StringFormatFlagsNoWrap,
+    StringTrimmingEllipsisCharacter, TextRenderingHintAntiAliasGridFit, UnitPixel,
 };
 
 // Standard GDI+ PixelFormat32bppPARGB: (11 | (32 << 8) | PixelFormatAlpha | PixelFormatPAlpha | PixelFormatGDI)
 const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+pub const MAX_VISIBLE_DEVICES: usize = 6;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetIconInfo, UpdateLayeredWindow, HICON, ICONINFO, ULW_ALPHA,
 };
@@ -37,6 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub enum RowTarget {
     Master,
     App(usize),
+    DeviceHeader,
+    DeviceItem(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,8 +51,20 @@ pub struct HitRect {
 }
 
 impl HitRect {
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    };
+
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        self.w > 0.0
+            && self.h > 0.0
+            && px >= self.x
+            && px <= self.x + self.w
+            && py >= self.y
+            && py <= self.y + self.h
     }
 }
 
@@ -62,8 +77,23 @@ pub struct RowLayout {
     pub hit_track_rect: HitRect,
 }
 
+pub struct RenderParams<'a> {
+    pub hwnd: HWND,
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub alpha: f32,
+    pub scale: f32,
+    pub theme: &'a Theme,
+    pub state: &'a AudioState,
+    pub hover_row: Option<RowTarget>,
+    pub dragging_row: Option<RowTarget>,
+    pub device_picker_open: bool,
+    pub device_scroll: usize,
+}
+
 pub struct RenderResult {
     pub rows: Vec<RowLayout>,
+    pub device_panel_rect: HitRect,
 }
 
 pub struct Renderer {
@@ -87,34 +117,68 @@ impl Renderer {
         }
     }
 
-    pub fn compute_size(app_count: usize, scale: f32) -> (i32, i32) {
+    pub fn compute_size(
+        app_count: usize,
+        device_count: usize,
+        device_picker_open: bool,
+        scale: f32,
+    ) -> (i32, i32) {
         let shadow_pad = 14.0 * scale;
         let card_w = 344.0 * scale;
         let pad_v = 8.0 * scale;
         let master_h = 44.0 * scale;
-        let divider_h = if app_count > 0 { 9.0 * scale } else { 0.0 };
+        let app_divider_h = if app_count > 0 { 9.0 * scale } else { 0.0 };
         let app_h = 34.0 * scale;
-        let card_h = pad_v + master_h + divider_h + (app_count as f32 * app_h) + pad_v;
+
+        let dev_divider_h = 9.0 * scale;
+        let dev_header_h = 32.0 * scale;
+        let dev_list_extra = if device_picker_open && device_count > 0 {
+            let visible = device_count.min(MAX_VISIBLE_DEVICES) as f32;
+            let panel_pad = 4.0 * scale;
+            let item_h = 30.0 * scale;
+            let gap = 6.0 * scale;
+            panel_pad * 2.0 + visible * item_h + gap
+        } else {
+            0.0
+        };
+
+        let card_h = pad_v
+            + master_h
+            + app_divider_h
+            + (app_count as f32 * app_h)
+            + dev_divider_h
+            + dev_list_extra
+            + dev_header_h
+            + pad_v;
 
         let total_w = (card_w + shadow_pad * 2.0).ceil() as i32;
         let total_h = (card_h + shadow_pad * 2.0).ceil() as i32;
         (total_w, total_h)
     }
 
-    pub fn render(
-        &self,
-        hwnd: HWND,
-        screen_x: i32,
-        screen_y: i32,
-        alpha: f32,
-        scale: f32,
-        theme: &Theme,
-        state: &AudioState,
-        hover_row: Option<RowTarget>,
-        dragging_row: Option<RowTarget>,
-    ) -> RenderResult {
-        let (width, height) = Self::compute_size(state.apps.len(), scale);
-        let mut rows = Vec::with_capacity(1 + state.apps.len());
+    pub fn render(&self, params: &RenderParams) -> RenderResult {
+        let RenderParams {
+            hwnd,
+            screen_x,
+            screen_y,
+            alpha,
+            scale,
+            theme,
+            state,
+            hover_row,
+            dragging_row,
+            device_picker_open,
+            ..
+        } = *params;
+
+        let (width, height) = Self::compute_size(
+            state.apps.len(),
+            state.devices.len(),
+            device_picker_open,
+            scale,
+        );
+        let mut rows = Vec::with_capacity(2 + state.apps.len() + MAX_VISIBLE_DEVICES);
+        let mut device_panel_rect = HitRect::ZERO;
 
         let shadow_pad = 14.0 * scale;
         let card_x = shadow_pad;
@@ -196,10 +260,12 @@ impl Renderer {
                     fill_round_rect(g, card_x, card_y, card_w, card_h, radius, theme.bg);
                     draw_round_rect(
                         g,
-                        card_x + 0.5,
-                        card_y + 0.5,
-                        card_w - 1.0,
-                        card_h - 1.0,
+                        HitRect {
+                            x: card_x + 0.5,
+                            y: card_y + 0.5,
+                            w: card_w - 1.0,
+                            h: card_h - 1.0,
+                        },
                         radius - 0.5,
                         1.0,
                         theme.border,
@@ -210,6 +276,7 @@ impl Renderer {
                     let font_master = create_font(font_family, 15.0 * scale, FontStyleRegular);
                     let font_app = create_font(font_family, 12.0 * scale, FontStyleRegular);
                     let font_pct = create_font(font_family, 12.5 * scale, FontStyleRegular);
+                    let font_device = create_font(font_family, 11.5 * scale, FontStyleRegular);
 
                     let fmt_left = create_string_format(
                         StringAlignmentNear,
@@ -290,9 +357,12 @@ impl Renderer {
                     // Speaker icon (vector)
                     draw_speaker_icon(
                         g,
-                        icon_x,
-                        icon_y,
-                        icon_box,
+                        HitRect {
+                            x: icon_x,
+                            y: icon_y,
+                            w: icon_box,
+                            h: icon_box,
+                        },
                         state.master_volume,
                         state.master_muted,
                         theme.text_primary,
@@ -304,10 +374,9 @@ impl Renderer {
                         g,
                         track_rect,
                         state.master_volume,
-                        theme.track_bg,
                         master_color,
                         master_hover,
-                        theme.text_primary,
+                        theme,
                         scale,
                     );
 
@@ -395,9 +464,12 @@ impl Renderer {
                             } else {
                                 draw_speaker_icon(
                                     g,
-                                    a_icon_x - 1.0 * scale,
-                                    a_icon_y - 1.0 * scale,
-                                    app_icon_size + 2.0 * scale,
+                                    HitRect {
+                                        x: a_icon_x - 1.0 * scale,
+                                        y: a_icon_y - 1.0 * scale,
+                                        w: app_icon_size + 2.0 * scale,
+                                        h: app_icon_size + 2.0 * scale,
+                                    },
                                     app.volume,
                                     app.muted,
                                     theme.text_secondary,
@@ -470,10 +542,9 @@ impl Renderer {
                                 g,
                                 a_track_rect,
                                 app.volume,
-                                theme.track_bg,
                                 fill_color,
                                 is_hover,
-                                theme.text_primary,
+                                theme,
                                 scale,
                             );
 
@@ -508,6 +579,22 @@ impl Renderer {
                         }
                     }
 
+                    // === Output Device Section (Drop-Up Picker + Active Device Bar) ===
+                    device_panel_rect = draw_output_device_section(
+                        g,
+                        HitRect {
+                            x: card_x,
+                            y: cur_y,
+                            w: card_w,
+                            h: card_h,
+                        },
+                        pad_x,
+                        font_device,
+                        fmt_left,
+                        params,
+                        &mut rows,
+                    );
+
                     // Cleanup fonts/formats
                     if !fmt_left.is_null() {
                         let _ = GdipDeleteStringFormat(fmt_left);
@@ -523,6 +610,9 @@ impl Renderer {
                     }
                     if !font_pct.is_null() {
                         let _ = GdipDeleteFont(font_pct);
+                    }
+                    if !font_device.is_null() {
+                        let _ = GdipDeleteFont(font_device);
                     }
                     if !font_family.is_null() {
                         let _ = GdipDeleteFontFamily(font_family);
@@ -569,7 +659,10 @@ impl Renderer {
             ReleaseDC(None, screen_dc);
         }
 
-        RenderResult { rows }
+        RenderResult {
+            rows,
+            device_panel_rect,
+        }
     }
 }
 
@@ -579,6 +672,325 @@ impl Drop for Renderer {
             GdiplusShutdown(self.token);
         }
     }
+}
+
+unsafe fn draw_output_device_section(
+    g: *mut GpGraphics,
+    card: HitRect,
+    pad_x: f32,
+    font_device: *mut GpFont,
+    fmt_left: *mut GpStringFormat,
+    params: &RenderParams,
+    rows: &mut Vec<RowLayout>,
+) -> HitRect {
+    let scale = params.scale;
+    let theme = params.theme;
+    let state = params.state;
+    let mut cur_y = card.y;
+    let mut device_panel_rect = HitRect::ZERO;
+
+    let dev_div_y = cur_y + 4.5 * scale;
+    draw_line(
+        g,
+        card.x + pad_x,
+        dev_div_y,
+        card.x + card.w - pad_x,
+        dev_div_y,
+        1.0,
+        theme.divider,
+    );
+    cur_y += 9.0 * scale;
+
+    if params.device_picker_open && !state.devices.is_empty() {
+        let total_devs = state.devices.len();
+        let visible_count = total_devs.min(MAX_VISIBLE_DEVICES);
+        let max_scroll = total_devs.saturating_sub(visible_count);
+        let start = params.device_scroll.min(max_scroll);
+        let end = (start + visible_count).min(total_devs);
+        let has_scroll = total_devs > MAX_VISIBLE_DEVICES;
+
+        let panel_pad = 4.0 * scale;
+        let item_h = 30.0 * scale;
+        let panel_rect = HitRect {
+            x: card.x + 8.0 * scale,
+            y: cur_y,
+            w: card.w - 16.0 * scale,
+            h: panel_pad * 2.0 + visible_count as f32 * item_h,
+        };
+        device_panel_rect = panel_rect;
+
+        fill_round_rect(
+            g,
+            panel_rect.x,
+            panel_rect.y,
+            panel_rect.w,
+            panel_rect.h,
+            8.0 * scale,
+            theme.panel_bg,
+        );
+        draw_round_rect(
+            g,
+            HitRect {
+                x: panel_rect.x + 0.5,
+                y: panel_rect.y + 0.5,
+                w: panel_rect.w - 1.0,
+                h: panel_rect.h - 1.0,
+            },
+            7.5 * scale,
+            1.0,
+            theme.divider,
+        );
+
+        let scroll_gutter = if has_scroll { 8.0 * scale } else { 0.0 };
+        let mut item_y = cur_y + panel_pad;
+        let dev_icon_size = 16.0 * scale;
+        let check_size = 12.0 * scale;
+
+        for (idx, dev) in state.devices.iter().enumerate().take(end).skip(start) {
+            let target = RowTarget::DeviceItem(idx);
+            let row_rect = HitRect {
+                x: panel_rect.x + 4.0 * scale,
+                y: item_y,
+                w: panel_rect.w - 8.0 * scale - scroll_gutter,
+                h: item_h,
+            };
+            let is_hover = params.hover_row == Some(target);
+            if is_hover {
+                fill_round_rect(
+                    g,
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.w,
+                    row_rect.h,
+                    6.0 * scale,
+                    theme.row_hover,
+                );
+            } else if dev.is_default {
+                fill_round_rect(
+                    g,
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.w,
+                    row_rect.h,
+                    6.0 * scale,
+                    theme.row_active,
+                );
+            }
+
+            if dev.is_default {
+                let pill_w = 3.0 * scale;
+                let pill_h = 14.0 * scale;
+                fill_round_rect(
+                    g,
+                    row_rect.x + 2.0 * scale,
+                    item_y + (item_h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                    pill_w * 0.5,
+                    theme.accent.argb(255),
+                );
+            }
+
+            let d_icon_x = row_rect.x + 10.0 * scale;
+            let d_icon_y = item_y + (item_h - dev_icon_size) * 0.5;
+            let icon_color = if dev.is_default {
+                theme.accent.argb(255)
+            } else if is_hover {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            draw_device_icon(
+                g,
+                dev.kind,
+                d_icon_x,
+                d_icon_y,
+                dev_icon_size,
+                icon_color,
+                scale,
+            );
+
+            let d_name_x = d_icon_x + dev_icon_size + 8.0 * scale;
+            let check_area_w = if dev.is_default { 22.0 * scale } else { 8.0 * scale };
+            let d_name_w = (row_rect.x + row_rect.w - check_area_w - d_name_x).max(0.0);
+            let name_color = if dev.is_default || is_hover {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            };
+            draw_text(
+                g,
+                &dev.name,
+                font_device,
+                fmt_left,
+                RectF {
+                    X: d_name_x,
+                    Y: item_y,
+                    Width: d_name_w,
+                    Height: item_h,
+                },
+                name_color,
+            );
+
+            if dev.is_default {
+                let check_cx = row_rect.x + row_rect.w - 12.0 * scale;
+                let check_cy = item_y + item_h * 0.5;
+                draw_checkmark(
+                    g,
+                    check_cx,
+                    check_cy,
+                    check_size,
+                    theme.accent.argb(255),
+                    scale,
+                );
+            }
+
+            rows.push(RowLayout {
+                target,
+                row_rect,
+                icon_rect: HitRect::ZERO,
+                track_rect: HitRect::ZERO,
+                hit_track_rect: HitRect::ZERO,
+            });
+
+            item_y += item_h;
+        }
+
+        if has_scroll {
+            let track_x = panel_rect.x + panel_rect.w - 6.0 * scale;
+            let track_y = cur_y + panel_pad + 2.0 * scale;
+            let track_h = (panel_rect.h - panel_pad * 2.0 - 4.0 * scale).max(8.0 * scale);
+            let thumb_h =
+                (track_h * (visible_count as f32 / total_devs as f32)).max(16.0 * scale);
+            let ratio = if max_scroll > 0 {
+                start as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + (track_h - thumb_h) * ratio;
+            fill_round_rect(
+                g,
+                track_x,
+                thumb_y,
+                3.0 * scale,
+                thumb_h,
+                1.5 * scale,
+                theme.text_muted,
+            );
+        }
+
+        cur_y += panel_rect.h + 6.0 * scale;
+    }
+
+    // Active output device toggle row (anchored at bottom)
+    let dev_header_h = 32.0 * scale;
+    let header_row = HitRect {
+        x: card.x + 6.0 * scale,
+        y: cur_y,
+        w: card.w - 12.0 * scale,
+        h: dev_header_h,
+    };
+    let header_hover = params.hover_row == Some(RowTarget::DeviceHeader);
+    if header_hover {
+        fill_round_rect(
+            g,
+            header_row.x,
+            header_row.y,
+            header_row.w,
+            header_row.h,
+            6.0 * scale,
+            theme.row_hover,
+        );
+    } else if params.device_picker_open {
+        fill_round_rect(
+            g,
+            header_row.x,
+            header_row.y,
+            header_row.w,
+            header_row.h,
+            6.0 * scale,
+            theme.row_active,
+        );
+    }
+
+    let active_dev = state.active_device();
+    let h_icon_size = 16.0 * scale;
+    let h_icon_x = card.x + pad_x + 5.0 * scale;
+    let h_icon_y = cur_y + (dev_header_h - h_icon_size) * 0.5;
+    let h_icon_color = if params.device_picker_open {
+        theme.accent.argb(255)
+    } else if header_hover {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
+    draw_device_icon(
+        g,
+        active_dev.map(|d| d.kind).unwrap_or(DeviceKind::Speakers),
+        h_icon_x,
+        h_icon_y,
+        h_icon_size,
+        h_icon_color,
+        scale,
+    );
+
+    let chevron_area_w = 24.0 * scale;
+    let h_name_x = h_icon_x + h_icon_size + 9.0 * scale;
+    let h_name_w = (card.x + card.w - pad_x - chevron_area_w - h_name_x).max(0.0);
+    let h_label = active_dev
+        .map(|d| d.name.as_str())
+        .unwrap_or("No output device");
+    let h_text_color = if header_hover || params.device_picker_open {
+        theme.text_primary
+    } else if active_dev.is_some() {
+        theme.text_secondary
+    } else {
+        theme.text_muted
+    };
+    draw_text(
+        g,
+        h_label,
+        font_device,
+        fmt_left,
+        RectF {
+            X: h_name_x,
+            Y: cur_y,
+            Width: h_name_w,
+            Height: dev_header_h,
+        },
+        h_text_color,
+    );
+
+    if !state.devices.is_empty() {
+        let chev_cx = card.x + card.w - pad_x - 8.0 * scale;
+        let chev_cy = cur_y + dev_header_h * 0.5;
+        let chev_color = if params.device_picker_open {
+            theme.accent.argb(255)
+        } else if header_hover {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        };
+        draw_chevron(
+            g,
+            chev_cx,
+            chev_cy,
+            10.0 * scale,
+            !params.device_picker_open,
+            chev_color,
+            scale,
+        );
+    }
+
+    rows.push(RowLayout {
+        target: RowTarget::DeviceHeader,
+        row_rect: header_row,
+        icon_rect: HitRect::ZERO,
+        track_rect: HitRect::ZERO,
+        hit_track_rect: HitRect::ZERO,
+    });
+
+    device_panel_rect
 }
 
 unsafe fn create_round_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
@@ -617,17 +1029,19 @@ unsafe fn fill_round_rect(
     let _ = GdipDeletePath(path);
 }
 
-unsafe fn draw_round_rect(
-    g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    stroke: f32,
-    color: u32,
-) {
-    let path = create_round_path(x, y, w, h, r);
+unsafe fn create_round_pen(color: u32, stroke: f32) -> *mut GpPen {
+    let mut pen: *mut GpPen = std::ptr::null_mut();
+    if GdipCreatePen1(color, stroke, UnitPixel, &mut pen).0 != 0 || pen.is_null() {
+        return std::ptr::null_mut();
+    }
+    let _ = GdipSetPenStartCap(pen, LineCapRound);
+    let _ = GdipSetPenEndCap(pen, LineCapRound);
+    let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+    pen
+}
+
+unsafe fn draw_round_rect(g: *mut GpGraphics, rect: HitRect, r: f32, stroke: f32, color: u32) {
+    let path = create_round_path(rect.x, rect.y, rect.w, rect.h, r);
     if path.is_null() {
         return;
     }
@@ -656,11 +1070,8 @@ unsafe fn draw_line(
     stroke: f32,
     color: u32,
 ) {
-    let mut pen: *mut GpPen = std::ptr::null_mut();
-    if GdipCreatePen1(color, stroke, UnitPixel, &mut pen).0 == 0 && !pen.is_null() {
-        let _ = GdipSetPenStartCap(pen, LineCapRound);
-        let _ = GdipSetPenEndCap(pen, LineCapRound);
-        let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+    let pen = create_round_pen(color, stroke);
+    if !pen.is_null() {
         let _ = GdipDrawLine(g, pen, x1, y1, x2, y2);
         let _ = GdipDeletePen(pen);
     }
@@ -670,14 +1081,13 @@ unsafe fn draw_slider(
     g: *mut GpGraphics,
     rect: HitRect,
     value: f32,
-    track_bg: u32,
     fill_color: u32,
     show_thumb: bool,
-    thumb_color: u32,
+    theme: &Theme,
     scale: f32,
 ) {
     let r = rect.h * 0.5;
-    fill_round_rect(g, rect.x, rect.y, rect.w, rect.h, r, track_bg);
+    fill_round_rect(g, rect.x, rect.y, rect.w, rect.h, r, theme.track_bg);
 
     let v = value.clamp(0.0, 1.0);
     let fill_w = (rect.w * v).max(if v > 0.0 { rect.h } else { 0.0 });
@@ -695,7 +1105,7 @@ unsafe fn draw_slider(
             cy - thumb_d * 0.5,
             thumb_d,
             thumb_d,
-            thumb_color,
+            theme.text_primary,
         );
         let inner_d = 6.0 * scale;
         fill_ellipse(
@@ -711,30 +1121,24 @@ unsafe fn draw_slider(
 
 unsafe fn draw_speaker_icon(
     g: *mut GpGraphics,
-    x: f32,
-    y: f32,
-    size: f32,
+    rect: HitRect,
     volume: f32,
     muted: bool,
     color: u32,
     scale: f32,
 ) {
-    let stroke = 1.55 * scale;
-    let mut pen: *mut GpPen = std::ptr::null_mut();
-    if GdipCreatePen1(color, stroke, UnitPixel, &mut pen).0 != 0 || pen.is_null() {
+    let pen = create_round_pen(color, 1.55 * scale);
+    if pen.is_null() {
         return;
     }
-    let _ = GdipSetPenStartCap(pen, LineCapRound);
-    let _ = GdipSetPenEndCap(pen, LineCapRound);
-    let _ = GdipSetPenLineJoin(pen, LineJoinRound);
 
     // Speaker body polygon outline (clean Fluent-inspired stroke icon)
-    let sx = |t: f32| x + size * t;
-    let sy = |t: f32| y + size * t;
+    let size = rect.w;
+    let sx = |t: f32| rect.x + size * t;
+    let sy = |t: f32| rect.y + size * t;
 
     let mut path: *mut GpPath = std::ptr::null_mut();
     if GdipCreatePath(FillModeAlternate, &mut path).0 == 0 && !path.is_null() {
-        use windows::Win32::Graphics::GdiPlus::GdipAddPathLine;
         let _ = GdipAddPathLine(path, sx(0.20), sy(0.40), sx(0.34), sy(0.40));
         let _ = GdipAddPathLine(path, sx(0.34), sy(0.40), sx(0.52), sy(0.24));
         let _ = GdipAddPathLine(path, sx(0.52), sy(0.24), sx(0.52), sy(0.76));
@@ -767,6 +1171,154 @@ unsafe fn draw_speaker_icon(
         }
     }
 
+    let _ = GdipDeletePen(pen);
+}
+
+unsafe fn draw_device_icon(
+    g: *mut GpGraphics,
+    kind: DeviceKind,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: u32,
+    scale: f32,
+) {
+    let pen = create_round_pen(color, 1.35 * scale);
+    if pen.is_null() {
+        return;
+    }
+
+    let sx = |t: f32| x + size * t;
+    let sy = |t: f32| y + size * t;
+
+    match kind {
+        DeviceKind::Headphones => {
+            // Headband arc
+            let mut band: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut band).0 == 0 && !band.is_null() {
+                let _ = GdipAddPathArc(band, sx(0.14), sy(0.14), size * 0.72, size * 0.72, 180.0, 180.0);
+                let _ = GdipDrawPath(g, pen, band);
+                let _ = GdipDeletePath(band);
+            }
+            // Left and right earcups
+            let left_cup = create_round_path(sx(0.10), sy(0.50), size * 0.21, size * 0.36, 2.0 * scale);
+            if !left_cup.is_null() {
+                let _ = GdipDrawPath(g, pen, left_cup);
+                let _ = GdipDeletePath(left_cup);
+            }
+            let right_cup = create_round_path(sx(0.69), sy(0.50), size * 0.21, size * 0.36, 2.0 * scale);
+            if !right_cup.is_null() {
+                let _ = GdipDrawPath(g, pen, right_cup);
+                let _ = GdipDeletePath(right_cup);
+            }
+        }
+        DeviceKind::Monitor => {
+            // Screen bezel
+            let screen = create_round_path(sx(0.08), sy(0.14), size * 0.84, size * 0.56, 2.0 * scale);
+            if !screen.is_null() {
+                let _ = GdipDrawPath(g, pen, screen);
+                let _ = GdipDeletePath(screen);
+            }
+            // Stand stem + base
+            let _ = GdipDrawLine(g, pen, sx(0.50), sy(0.70), sx(0.50), sy(0.86));
+            let _ = GdipDrawLine(g, pen, sx(0.28), sy(0.86), sx(0.72), sy(0.86));
+        }
+        DeviceKind::Speakers => {
+            // Speaker cabinet
+            let box_path = create_round_path(sx(0.21), sy(0.10), size * 0.58, size * 0.80, 2.2 * scale);
+            if !box_path.is_null() {
+                let _ = GdipDrawPath(g, pen, box_path);
+                let _ = GdipDeletePath(box_path);
+            }
+            // Tweeter dot
+            let tweeter_d = (size * 0.14).max(2.0 * scale);
+            fill_ellipse(
+                g,
+                sx(0.50) - tweeter_d * 0.5,
+                sy(0.30) - tweeter_d * 0.5,
+                tweeter_d,
+                tweeter_d,
+                color,
+            );
+            // Woofer ring
+            let woofer_d = size * 0.30;
+            let _ = GdipDrawEllipse(
+                g,
+                pen,
+                sx(0.50) - woofer_d * 0.5,
+                sy(0.63) - woofer_d * 0.5,
+                woofer_d,
+                woofer_d,
+            );
+        }
+    }
+
+    let _ = GdipDeletePen(pen);
+}
+
+unsafe fn draw_chevron(
+    g: *mut GpGraphics,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    up: bool,
+    color: u32,
+    scale: f32,
+) {
+    let pen = create_round_pen(color, 1.5 * scale);
+    if pen.is_null() {
+        return;
+    }
+
+    let hw = size * 0.38;
+    let hh = size * 0.20;
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path).0 == 0 && !path.is_null() {
+        if up {
+            let _ = GdipAddPathLine(path, cx - hw, cy + hh, cx, cy - hh);
+            let _ = GdipAddPathLine(path, cx, cy - hh, cx + hw, cy + hh);
+        } else {
+            let _ = GdipAddPathLine(path, cx - hw, cy - hh, cx, cy + hh);
+            let _ = GdipAddPathLine(path, cx, cy + hh, cx + hw, cy - hh);
+        }
+        let _ = GdipDrawPath(g, pen, path);
+        let _ = GdipDeletePath(path);
+    }
+    let _ = GdipDeletePen(pen);
+}
+
+unsafe fn draw_checkmark(
+    g: *mut GpGraphics,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: u32,
+    scale: f32,
+) {
+    let pen = create_round_pen(color, 1.7 * scale);
+    if pen.is_null() {
+        return;
+    }
+
+    let mut path: *mut GpPath = std::ptr::null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path).0 == 0 && !path.is_null() {
+        let _ = GdipAddPathLine(
+            path,
+            cx - size * 0.36,
+            cy + size * 0.02,
+            cx - size * 0.08,
+            cy + size * 0.30,
+        );
+        let _ = GdipAddPathLine(
+            path,
+            cx - size * 0.08,
+            cy + size * 0.30,
+            cx + size * 0.40,
+            cy - size * 0.28,
+        );
+        let _ = GdipDrawPath(g, pen, path);
+        let _ = GdipDeletePath(path);
+    }
     let _ = GdipDeletePen(pen);
 }
 

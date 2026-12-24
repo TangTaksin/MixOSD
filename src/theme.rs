@@ -42,6 +42,8 @@ pub struct Theme {
     pub track_bg: u32,
     pub divider: u32,
     pub row_hover: u32,
+    pub row_active: u32,
+    pub panel_bg: u32,
     pub muted_bar: u32,
 }
 
@@ -67,6 +69,8 @@ impl Theme {
                 track_bg: argb(115, 165, 165, 165),
                 divider: argb(26, 255, 255, 255),
                 row_hover: argb(18, 255, 255, 255),
+                row_active: argb(24, 255, 255, 255),
+                panel_bg: argb(95, 20, 20, 20),
                 muted_bar: argb(180, 130, 130, 130),
             }
         } else {
@@ -81,6 +85,8 @@ impl Theme {
                 track_bg: argb(95, 120, 120, 120),
                 divider: argb(22, 0, 0, 0),
                 row_hover: argb(14, 0, 0, 0),
+                row_active: argb(20, 0, 0, 0),
+                panel_bg: argb(18, 0, 0, 0),
                 muted_bar: argb(160, 140, 140, 140),
             }
         }

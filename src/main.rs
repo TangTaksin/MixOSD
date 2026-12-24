@@ -7,7 +7,7 @@ mod theme;
 
 use audio::{AudioBackend, AudioState};
 use hook::{KeyboardHook, WM_APP_VOL_DOWN, WM_APP_VOL_MUTE, WM_APP_VOL_UP};
-use renderer::{Renderer, RowLayout, RowTarget};
+use renderer::{HitRect, RenderParams, Renderer, RowLayout, RowTarget, MAX_VISIBLE_DEVICES};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,7 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HWND_TOPMOST,
-    ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    ICONINFO, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NULL,
@@ -66,6 +67,8 @@ const MENU_PAUSE: usize = 1002;
 const MENU_HIDE_TRAY: usize = 1003;
 const MENU_AUTOSTART: usize = 1004;
 const MENU_EXIT: usize = 1005;
+const MENU_DEVICE_BASE: usize = 2000;
+const MENU_DEVICE_MAX: usize = 2064;
 
 const AUTO_HIDE_MS: u32 = 2600;
 const VOL_STEP_PCT: f32 = 2.0;
@@ -96,6 +99,8 @@ struct AppState {
     audio_state: AudioState,
     last_session_refresh: Instant,
     rows: Vec<RowLayout>,
+    device_panel_rect: HitRect,
+    last_mouse_pos: Option<(f32, f32)>,
     hover_row: Option<RowTarget>,
     dragging_row: Option<RowTarget>,
     mouse_inside: bool,
@@ -107,6 +112,9 @@ struct AppState {
     tray_icon: Option<HICON>,
     tray_hidden: bool,
     menu_open: bool,
+    device_picker_open: bool,
+    device_scroll: usize,
+    menu_device_ids: Vec<String>,
     last_w: i32,
     last_h: i32,
     scale: f32,
@@ -209,6 +217,8 @@ fn main() {
             audio_state,
             last_session_refresh: Instant::now(),
             rows: Vec::new(),
+            device_panel_rect: HitRect::ZERO,
+            last_mouse_pos: None,
             hover_row: None,
             dragging_row: None,
             mouse_inside: false,
@@ -220,6 +230,9 @@ fn main() {
             tray_icon,
             tray_hidden,
             menu_open: false,
+            device_picker_open: false,
+            device_scroll: 0,
+            menu_device_ids: Vec::new(),
             last_w: 0,
             last_h: 0,
             scale,
@@ -388,6 +401,10 @@ impl AppState {
                     self.vis = VisState::Hidden;
                     self.hover_row = None;
                     self.dragging_row = None;
+                    self.device_picker_open = false;
+                    self.device_scroll = 0;
+                    self.device_panel_rect = HitRect::ZERO;
+                    self.last_mouse_pos = None;
                     self.mouse_inside = false;
                     self.tracking_leave = false;
                     unsafe {
@@ -422,22 +439,42 @@ impl AppState {
     }
 
     fn redraw(&mut self) {
-        let (w, h) = Renderer::compute_size(self.audio_state.apps.len(), self.scale);
+        if self.audio_state.devices.is_empty() {
+            self.device_picker_open = false;
+            self.device_scroll = 0;
+        } else {
+            let max_scroll = self
+                .audio_state
+                .devices
+                .len()
+                .saturating_sub(MAX_VISIBLE_DEVICES);
+            self.device_scroll = self.device_scroll.min(max_scroll);
+        }
+
+        let (w, h) = Renderer::compute_size(
+            self.audio_state.apps.len(),
+            self.audio_state.devices.len(),
+            self.device_picker_open,
+            self.scale,
+        );
         let (x, y) = self.compute_position(w, h);
         self.last_w = w;
         self.last_h = h;
-        let res = self.renderer.render(
-            self.hwnd,
-            x,
-            y,
-            self.alpha,
-            self.scale,
-            &self.theme,
-            &self.audio_state,
-            self.hover_row,
-            self.dragging_row,
-        );
+        let res = self.renderer.render(&RenderParams {
+            hwnd: self.hwnd,
+            screen_x: x,
+            screen_y: y,
+            alpha: self.alpha,
+            scale: self.scale,
+            theme: &self.theme,
+            state: &self.audio_state,
+            hover_row: self.hover_row,
+            dragging_row: self.dragging_row,
+            device_picker_open: self.device_picker_open,
+            device_scroll: self.device_scroll,
+        });
         self.rows = res.rows;
+        self.device_panel_rect = res.device_panel_rect;
     }
 
     fn apply_drag(&mut self, px: f32) {
@@ -459,12 +496,14 @@ impl AppState {
                     AudioBackend::set_app_volume(app, t);
                 }
             }
+            RowTarget::DeviceHeader | RowTarget::DeviceItem(_) => return,
         }
         self.redraw();
     }
 
     fn handle_mouse_move(&mut self, px: f32, py: f32) {
         self.mouse_inside = true;
+        self.last_mouse_pos = Some((px, py));
         self.arm_leave_tracking();
         self.cancel_auto_hide();
 
@@ -490,6 +529,59 @@ impl AppState {
         self.arm_leave_tracking();
         self.cancel_auto_hide();
 
+        if let Some(hit) = self
+            .rows
+            .iter()
+            .find(|r| r.row_rect.contains(px, py))
+            .map(|r| r.target)
+        {
+            match hit {
+                RowTarget::DeviceHeader => {
+                    if self.device_picker_open {
+                        self.device_picker_open = false;
+                        self.device_scroll = 0;
+                    } else {
+                        self.audio_state = self.audio.refresh();
+                        self.last_session_refresh = Instant::now();
+                        if !self.audio_state.devices.is_empty() {
+                            self.device_picker_open = true;
+                            // Ensure the currently active device is visible in the scroll window.
+                            let active_idx = self
+                                .audio_state
+                                .devices
+                                .iter()
+                                .position(|d| d.is_default)
+                                .unwrap_or(0);
+                            if active_idx >= MAX_VISIBLE_DEVICES {
+                                self.device_scroll = active_idx + 1 - MAX_VISIBLE_DEVICES;
+                            } else {
+                                self.device_scroll = 0;
+                            }
+                        }
+                    }
+                    self.redraw();
+                    return;
+                }
+                RowTarget::DeviceItem(idx) => {
+                    if let Some(dev) = self.audio_state.devices.get(idx) {
+                        let id = dev.id.clone();
+                        let already_default = dev.is_default;
+                        if !already_default {
+                            self.audio.set_default_output_device(&id);
+                        }
+                    }
+                    self.device_picker_open = false;
+                    self.device_scroll = 0;
+                    self.hover_row = None;
+                    self.audio_state = self.audio.refresh();
+                    self.last_session_refresh = Instant::now();
+                    self.redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if let Some(layout) = self.rows.iter().find(|r| r.icon_rect.contains(px, py)) {
             match layout.target {
                 RowTarget::Master => {
@@ -502,6 +594,7 @@ impl AppState {
                         AudioBackend::toggle_app_mute(app);
                     }
                 }
+                RowTarget::DeviceHeader | RowTarget::DeviceItem(_) => return,
             }
             self.redraw();
             return;
@@ -542,8 +635,30 @@ impl AppState {
     }
 
     fn handle_wheel(&mut self, delta: i16) {
-        let step_pct = if delta > 0 { VOL_STEP_PCT } else { -VOL_STEP_PCT };
+        let in_device_area = matches!(
+            self.hover_row,
+            Some(RowTarget::DeviceHeader | RowTarget::DeviceItem(_))
+        ) || (self.device_picker_open
+            && self
+                .last_mouse_pos
+                .is_some_and(|(mx, my)| self.device_panel_rect.contains(mx, my)));
+
+        if in_device_area {
+            if self.device_picker_open && self.audio_state.devices.len() > MAX_VISIBLE_DEVICES {
+                let max_scroll = self.audio_state.devices.len() - MAX_VISIBLE_DEVICES;
+                if delta > 0 {
+                    self.device_scroll = self.device_scroll.saturating_sub(1);
+                } else {
+                    self.device_scroll = (self.device_scroll + 1).min(max_scroll);
+                }
+                self.redraw();
+            }
+            self.reset_auto_hide();
+            return;
+        }
+
         let target = self.hover_row.unwrap_or(RowTarget::Master);
+        let step_pct = if delta > 0 { VOL_STEP_PCT } else { -VOL_STEP_PCT };
         match target {
             RowTarget::Master => {
                 let (v, m) = self.audio.adjust_master(step_pct);
@@ -557,6 +672,7 @@ impl AppState {
                     AudioBackend::set_app_volume(app, next);
                 }
             }
+            RowTarget::DeviceHeader | RowTarget::DeviceItem(_) => {}
         }
         self.reset_auto_hide();
         self.redraw();
@@ -685,6 +801,7 @@ unsafe extern "system" fn wnd_proc(
                     st.tracking_leave = false;
                     if st.dragging_row.is_none() {
                         st.mouse_inside = false;
+                        st.last_mouse_pos = None;
                         st.hover_row = None;
                         st.redraw();
                         st.reset_auto_hide();
@@ -729,9 +846,8 @@ unsafe extern "system" fn wnd_proc(
             APP.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.theme = Theme::load();
-                    let new_icon = create_tray_icon(st.theme.accent);
-                    if new_icon.is_some() {
-                        if let Some(old) = st.tray_icon.replace(new_icon.unwrap()) {
+                    if let Some(new_icon) = create_tray_icon(st.theme.accent) {
+                        if let Some(old) = st.tray_icon.replace(new_icon) {
                             let _ = DestroyIcon(old);
                         }
                         if !st.tray_hidden {
@@ -791,6 +907,19 @@ unsafe extern "system" fn wnd_proc(
                 MENU_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
+                id if (MENU_DEVICE_BASE..MENU_DEVICE_MAX).contains(&id) => {
+                    let idx = id - MENU_DEVICE_BASE;
+                    APP.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            if let Some(dev_id) = st.menu_device_ids.get(idx).cloned() {
+                                st.audio.set_default_output_device(&dev_id);
+                                st.device_picker_open = false;
+                                st.device_scroll = 0;
+                                st.show_or_refresh(true);
+                            }
+                        }
+                    });
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -820,13 +949,23 @@ unsafe fn get_primary_scale() -> f32 {
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {
-    let tray_hidden = APP.with(|cell| {
+    let (tray_hidden, devices_snapshot): (bool, Vec<(String, String, bool)>) = APP.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.menu_open = true;
             st.cancel_auto_hide();
-            st.tray_hidden
+            st.audio_state = st.audio.refresh();
+            st.last_session_refresh = Instant::now();
+            let list: Vec<(String, String, bool)> = st
+                .audio_state
+                .devices
+                .iter()
+                .take(MENU_DEVICE_MAX - MENU_DEVICE_BASE)
+                .map(|d| (d.id.clone(), d.name.clone(), d.is_default))
+                .collect();
+            st.menu_device_ids = list.iter().map(|(id, _, _)| id.clone()).collect();
+            (st.tray_hidden, list)
         } else {
-            false
+            (false, Vec::new())
         }
     });
 
@@ -840,6 +979,35 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show Mixer"));
+
+    if let Ok(dev_menu) = CreatePopupMenu() {
+        if devices_snapshot.is_empty() {
+            let _ = AppendMenuW(
+                dev_menu,
+                MF_STRING | MF_DISABLED | MF_GRAYED,
+                0,
+                w!("No output device"),
+            );
+        } else {
+            for (i, (_, name, is_default)) in devices_snapshot.iter().enumerate() {
+                let flags = if *is_default {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let label = HSTRING::from(name.as_str());
+                let _ = AppendMenuW(dev_menu, flags, MENU_DEVICE_BASE + i, &label);
+            }
+        }
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            dev_menu.0 as usize,
+            w!("Output Device"),
+        );
+    }
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     let pause_flags = if KeyboardHook::is_paused() {
         MF_STRING | MF_CHECKED
